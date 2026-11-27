@@ -75,6 +75,14 @@
 - 存储：迁移 0006 给 `etf_snapshots` 与 `intraday_points` 各加可空列 `turnover_yi`。refreshData 定版写入时存全天成交额；refreshIntraday 每小时覆盖存当日累计成交额。锚点行与上线前历史行为 null（无成交额），不回填、不估算。
 - 口径：`avgTurnover` 取每只基金最近最多 5 条带成交额的定版快照求均值，响应里同时给 `turnoverSampleDays` 标明实际覆盖天数（上线初期 <5 属正常，攒满 5 个定版日后即为真·近5日均）。合计口径 = 9 只各自盘中累计之和 vs 9 只各自日均之和。成交额只出现在 intraday 响应块与盘中估算条，不进 overview、趋势点、统计与小结。
 
+## 2026-11-27 收盘后假 0 修复（份额定版门槛 v2）
+- 用户原话：收盘后「今日流入榜」全部变成 0 了（截图 16:31，全 9 只当日流入 0.0 / 强度 0.00%）。
+- 实证根因（证据包隔离库 + 实时探针）：旧门槛假设「15:05 后抓到的当日行情即定版」，但腾讯行情的总股本（idx72）收盘后并不立即更新——价格/成交额收盘即定版，份额要等交易所晚间发布后才更新，且两所不同步。证据：生产库 2026-11-27 行于 16:29:48 写入，价格是真收盘价（510300 4.162），但 9 只份额与 11-26 逐只精确相同；16:33 实时探针复测仍相同。更早的 2026-11-25 行（21:12 写入）同样中招一半：深交所 159919 已是真实 11-25 份额（−2.82 亿份），7 只上交所基金却仍精确等于 11-24——上交所份额发布时间晚于 21:12。此前各日真实行均在次日 08:45–08:50 或当晚 23:57 写入。
+- 修复（服务端，写入与读取双侧）：份额定版 = 时间下限（当日 15:05 后或次日抓取）＋「批次已发布」数据信号——按（日期 × 交易所）分组，该所至少一只基金份额与上一条定版记录不同，才认为该批次已更新；全所逐只精确未变即视为仍是上一日口径，不写入（refreshData）、不读取（loadSeries）。写入侧另加无缺日要求（基线必须是该日上一交易日，否则陈旧份额属于缺失日而非上一记录日，同样会被误读）。无基线的整批首行（如 159919 在首个记录日）无法伪造 0，按时间下限放行。沪深300指数日线仍用纯时间门槛（收盘价收盘即定版）。
+- 存量修复：读取侧门槛直接隐藏生产库中 2026-11-27 的假行与 2026-11-25 的 7 只上交所假行（及其假小结），无需删库；11-25 上交所真实份额已无从追回，该所基金 11-26 的变化按与 11-24 对比呈现（两日合并口径），11-25 合计 −11.68 亿（深交所真实行）不变。今晚份额发布后（或明早行情仍显示 11-27 日期时）任一次刷新会以真实份额 upsert 覆盖假行并重算当日小结与周报。
+- 验证（沙箱复刻生产库实测）：getDashboard 最新定版日回到 2026-11-26（当日合计 +456.83 亿），累计流入恢复 +633.86 亿，11-27 以盘中估算条呈现（收盘价 +5.13% 等、合计成交额 633.95 亿）；16:41 实时调用 refresh 路径正确拒写并记录「已收盘，但份额尚未发布」。
+- 页面文案同步：结论面板状态小字由「今晚约 18:30 更新」改为「今日份额今晚发布后自动替换（收盘价已定版，份额以交易所晚间发布为准）」——18:30 定时刷新仍会尝试，但能否写入取决于份额是否已发布，不再承诺具体时刻。提示主代理：外部 20:26 定版核对与 18:30 定时刷新都可能早于上交所份额发布，届时页面/API 给出的是「尚未发布」而非定版数字，属预期行为。
+
 ## Long-term data behavior
 - **Refresh policy**: refreshData fetches all 8 funds from qt.gtimg.cn and upserts one snapshot per (fund, trade date); getDashboard serves stored snapshots and, when the newest snapshot is not from today (Asia/Shanghai), triggers the same fetch path so the page self-heals on open. A daily silent cron (18:30 Asia/Shanghai, after close) calls refreshData to keep history accumulating even when the page is not opened. Manual refresh button calls refreshData.
 - **Growth**: snapshots table keyed by (code, date); prune to the latest 60 trading days per fund. Seeded once with the two brief-supplied anchor rows (510300/510310 on 2026-11-19, shares only from the brief, price/scale left null and rendered as —) so day-change and progress have a real baseline from day one; no other rows are fabricated — the 20-day history table fills in as real snapshots accumulate.

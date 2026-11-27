@@ -83,17 +83,40 @@ function todayShanghai(): string {
 //
 // The Tencent feed answers with the current calendar date from pre-market
 // on, but the total-shares figure it carries is still the previous close's
-// until the day's data settles after the close. Writing such a quote as
-// today's snapshot fabricates a "today = 0 inflow" day that then poisons
-// every trend, chart and statistic. A trade date's data therefore counts
-// as real only once it is final:
-//   - the fetch happened on a later calendar day than the trade date, or
-//   - the fetch happened on the trade date itself at/after 15:05
-//     Asia/Shanghai (after the 15:00 close).
-// Quotes/snapshots that fail this test are "provisional": refreshData does
-// not store them, and loadSeries ignores any that were stored by earlier
-// builds, so no chart axis, window statistic or daily summary can ever
-// include a day whose data has not actually arrived.
+// until the exchange publishes the day's share counts and the feed picks
+// them up. Prices settle at the 15:00 close; share counts do NOT — they
+// are republished in the evening, exchange by exchange, hours after the
+// close. Measured on live data:
+//   - 2026-11-25, fetched 21:12: the SZSE fund (159919) already carried
+//     its real 11-25 shares, while all seven SSE funds still carried
+//     11-24's share counts exactly (a fake all-zero day for SSE).
+//   - 2026-11-27, fetched 16:29 and re-probed 16:33: all nine funds
+//     still carried 11-26's share counts exactly, on a day the market
+//     rose ~5% — the page showed 当日流入 0.0 for every fund.
+// An earlier version of this gate treated "fetched at/after 15:05" as
+// final; that is only true for prices. Writing a not-yet-republished
+// quote as the day's snapshot fabricates a "today = 0 inflow" day that
+// then poisons every trend, chart and statistic.
+//
+// A trade date's SHARES therefore count as final only when:
+//   - the fetch happened on a later calendar day than the trade date
+//     (by then the feed's figure for that date is the published one), or
+//   - the fetch happened on the trade date itself at/after 15:05 AND
+//     the exchange's share batch for that date has actually been
+//     republished — detected from the data itself: at least one fund
+//     of the exchange shows shares different from the previous final
+//     row. Nine (or seven) funds being simultaneously unchanged to the
+//     share is the feed's stale carry-over, not a market outcome.
+// The write side (doRefresh) additionally requires the stored baseline
+// to be the quote date's previous trading day: if a day was missed,
+// the feed's carried-over shares belong to the missed day, not to the
+// previous stored one, and the batch test would misread them as new.
+// Quotes/snapshots that fail these tests are "provisional": refreshData
+// does not store them, and loadSeries ignores any that were stored by
+// earlier builds, so no chart axis, window statistic or daily summary
+// can ever include a day whose share data has not actually arrived.
+// (syncIndexHistory keeps the plain time rule: an index close is a
+// price, and prices ARE final at the close.)
 
 const FINAL_MINUTES = 15 * 60 + 5; // 15:05 Asia/Shanghai
 
@@ -114,13 +137,26 @@ function shanghaiClock(d: Date): { date: string; minutes: number } {
   };
 }
 
-/** Was `tradeDate`'s data final at instant `at`? */
+/** Time floor for finality: was `tradeDate` past its close at `at`? */
 function isFinalAt(tradeDate: string, at: Date): boolean {
   const c = shanghaiClock(at);
   if (c.date > tradeDate) return true;
   if (c.date < tradeDate) return false;
   return c.minutes >= FINAL_MINUTES;
 }
+
+/** Previous weekday (Mon–Fri) before dateStr; holidays are not modelled,
+ *  so after a holiday the write-side contiguity check simply defers the
+ *  day's write to a later-day fetch instead of risking a stale write. */
+function prevWeekday(dateStr: string): string {
+  const d = new Date(`${dateStr}T12:00:00Z`);
+  do {
+    d.setUTCDate(d.getUTCDate() - 1);
+  } while (d.getUTCDay() === 0 || d.getUTCDay() === 6);
+  return d.toISOString().slice(0, 10);
+}
+
+const batchKey = (tradeDate: string, exchange: string) => `${tradeDate}|${exchange}`;
 
 // ---------- quote fetching ----------
 
@@ -197,17 +233,60 @@ type Snap = { date: string; sharesYi: number; price: number | null; scaleYi: num
 async function loadSeries(ctx: Ctx): Promise<Map<string, Snap[]>> {
   const db = ctx.db<typeof schema>();
   const rows = await db.select().from(schema.etfSnapshots).orderBy(asc(schema.etfSnapshots.tradeDate));
-  const byCode = new Map<string, Snap[]>();
+  type RawSnap = Snap & { fetchedAt: Date };
+  const raw = new Map<string, RawSnap[]>();
   for (const r of rows) {
-    // Provisional rows (a trade date fetched before that date's data was
-    // final — e.g. an intraday write carrying the previous close's shares)
-    // are not real data for that date and are excluded from every series,
-    // trend and statistic. Price-less rows are the user-supplied anchors,
-    // which are baselines by definition and always count.
-    if (r.price != null && !isFinalAt(r.tradeDate, r.fetchedAt)) continue;
-    const list = byCode.get(r.code) ?? [];
-    list.push({ date: r.tradeDate, sharesYi: r.sharesYi, price: r.price, scaleYi: r.scaleYi, turnoverYi: r.turnoverYi });
-    byCode.set(r.code, list);
+    const list = raw.get(r.code) ?? [];
+    list.push({ date: r.tradeDate, sharesYi: r.sharesYi, price: r.price, scaleYi: r.scaleYi, turnoverYi: r.turnoverYi, fetchedAt: r.fetchedAt });
+    raw.set(r.code, list);
+  }
+  // Batch-republish evidence per (trade date, exchange), computed from
+  // the stored rows themselves: did at least one fund of the exchange
+  // change shares versus its own previous stored row on that date? A
+  // batch in which every fund exactly equals its previous row was
+  // captured before the exchange published that date's share counts.
+  // A batch with no baseline at all (every fund's first-ever row, e.g.
+  // 159919 — the only SZSE fund — on the first recorded day) cannot
+  // fabricate a zero-change day, since a first row has nothing to
+  // compare against; it falls back to the plain time rule.
+  const batchMoved = new Map<string, boolean>();
+  const batchHasBaseline = new Map<string, boolean>();
+  for (const def of FUNDS) {
+    const list = raw.get(def.code) ?? [];
+    for (let i = 1; i < list.length; i++) {
+      const cur = list[i]!;
+      const prev = list[i - 1]!;
+      const key = batchKey(cur.date, def.exchange);
+      batchHasBaseline.set(key, true);
+      if (cur.sharesYi !== prev.sharesYi) batchMoved.set(key, true);
+      else if (!batchMoved.has(key)) batchMoved.set(key, false);
+    }
+  }
+  const byCode = new Map<string, Snap[]>();
+  for (const def of FUNDS) {
+    const kept: Snap[] = [];
+    for (const r of raw.get(def.code) ?? []) {
+      // Provisional rows are not real data for their date and are
+      // excluded from every series, trend and statistic: rows fetched
+      // before the close settled, and rows fetched the same day whose
+      // exchange batch had not actually been republished yet (the
+      // stale-shares write this gate exists to keep out — e.g. the
+      // 2026-11-27 rows an earlier build wrote at 16:29 with the
+      // previous day's share counts). Price-less rows are the
+      // user-supplied anchors, baselines by definition, always kept.
+      if (r.price != null) {
+        const c = shanghaiClock(r.fetchedAt);
+        const key = batchKey(r.date, def.exchange);
+        const final =
+          c.date > r.date ||
+          (c.date === r.date &&
+            c.minutes >= FINAL_MINUTES &&
+            (batchMoved.get(key) === true || batchHasBaseline.get(key) !== true));
+        if (!final) continue;
+      }
+      kept.push({ date: r.date, sharesYi: r.sharesYi, price: r.price, scaleYi: r.scaleYi, turnoverYi: r.turnoverYi });
+    }
+    byCode.set(def.code, kept);
   }
   return byCode;
 }
@@ -771,14 +850,63 @@ async function doRefresh(
       /* comparison panel simply keeps its previous samples */
     }
     const fetched = await fetchQuotes();
-    // Finality gate: a quote dated today that arrives before the close has
-    // settled still carries the previous close's share count; storing it
-    // would fabricate a zero-change day. Only final quotes are written —
-    // tonight's post-close refresh upserts the real figures for the date.
-    const quotes = fetched.filter((q) => isFinalAt(q.tradeDate, now));
+    // Finality gate (see the gate comment above): a quote is written
+    // only when its SHARES are final for its trade date — past the time
+    // floor, and for same-day fetches only once the exchange's share
+    // batch has actually been republished. Prices being final at the
+    // close is not enough: on 2026-11-27 the feed still carried the
+    // previous day's share counts at 16:29, and writing them produced
+    // an all-zero "inflow" day. Blocked quotes are simply not written;
+    // a later fetch (this evening once the batch lands, or the next
+    // morning while the feed still shows the date) upserts the real
+    // figures.
+    const before = await loadSeries(ctx);
+    const baselineOf = (code: string): Snap | undefined => {
+      const list = before.get(code) ?? [];
+      return list[list.length - 1];
+    };
+    const exchangeOf = (code: string): string => FUNDS.find((f) => f.code === code)?.exchange ?? "";
+    const batchOk = new Map<string, boolean>();
+    const batchQuotes = new Map<string, Quote[]>();
+    for (const q of fetched) {
+      const key = batchKey(q.tradeDate, exchangeOf(q.code));
+      const list = batchQuotes.get(key) ?? [];
+      list.push(q);
+      batchQuotes.set(key, list);
+    }
+    for (const [key, qs] of batchQuotes) {
+      const date = qs[0]!.tradeDate;
+      if (!isFinalAt(date, now)) {
+        batchOk.set(key, false);
+        continue;
+      }
+      if (shanghaiClock(now).date > date) {
+        // Fetched on a later day: the feed's figure for that date is
+        // the published one.
+        batchOk.set(key, true);
+        continue;
+      }
+      // Same-day fetch: the batch counts as republished only if the
+      // stored baseline is the quote date's previous trading day (no
+      // gap — with a gap, the feed's carried-over shares belong to the
+      // missed day and would be misread as this date's) and at least
+      // one fund of the exchange moved versus that baseline.
+      const prevDay = prevWeekday(date);
+      const contiguous = qs.every((q) => {
+        const b = baselineOf(q.code);
+        return b == null || b.date === prevDay;
+      });
+      const moved = qs.some((q) => {
+        const b = baselineOf(q.code);
+        return b != null && q.sharesYi !== b.sharesYi;
+      });
+      batchOk.set(key, contiguous && moved);
+    }
+    const quotes = fetched.filter((q) => batchOk.get(batchKey(q.tradeDate, exchangeOf(q.code))) === true);
+    const heldBack = fetched.length - quotes.length;
     if (quotes.length === 0) {
       const pendingDate = fetched[0]?.tradeDate ?? null;
-      const byCode = await loadSeries(ctx);
+      const byCode = before;
       // Summaries depend only on stored snapshots, so they are maintained
       // even when today's quote is not final yet.
       await ensureSummaries(ctx, byCode);
@@ -788,8 +916,11 @@ async function doRefresh(
         const d = list[list.length - 1]?.date;
         if (d && (!latestFinal || d > latestFinal)) latestFinal = d;
       }
+      const pastClose = pendingDate != null && isFinalAt(pendingDate, now);
       const message = pendingDate
-        ? `${pendingDate} 的份额数据尚未收盘定版，本次未写入；页面继续显示最近一个有数据的交易日 ${latestFinal ?? "—"}`
+        ? pastClose
+          ? `${pendingDate} 已收盘，但份额尚未发布（行情仍是上一交易日的份额口径），本次未写入；份额定版后自动补写，页面继续显示最近一个有数据的交易日 ${latestFinal ?? "—"}`
+          : `${pendingDate} 的份额数据尚未收盘定版，本次未写入；页面继续显示最近一个有数据的交易日 ${latestFinal ?? "—"}`
         : "行情已返回，但没有可定版的数据，本次未写入";
       await recordMeta(ctx, true, message);
       return { ok: true, updatedCount: 0, tradeDate: latestFinal, message, fetchedAt: now.toISOString() };
@@ -828,7 +959,9 @@ async function doRefresh(
     await ensureWeeklySummaries(ctx, byCode);
 
     const tradeDate = quotes[0]?.tradeDate ?? null;
-    const message = `已更新 ${quotes.length} 只基金，数据日期 ${tradeDate ?? "—"}`;
+    const message =
+      `已更新 ${quotes.length} 只基金，数据日期 ${tradeDate ?? "—"}` +
+      (heldBack > 0 ? `；另有 ${heldBack} 只基金的份额尚未定版，本次未写入，定版后自动补写` : "");
     await recordMeta(ctx, true, message);
     return { ok: true, updatedCount: quotes.length, tradeDate, message, fetchedAt: now.toISOString() };
   } catch (e) {
@@ -884,14 +1017,13 @@ async function doRefreshIntraday(
       return skip(`行情日期不是今天（${clock.date}），非交易日或数据未更新，跳过盘中抓取`, quotes[0]?.tradeDate ?? null);
     }
     // If today's final snapshot already exists, the estimate is obsolete.
-    const existing = await db
-      .select({ fetchedAt: schema.etfSnapshots.fetchedAt, price: schema.etfSnapshots.price })
-      .from(schema.etfSnapshots)
-      .where(eq(schema.etfSnapshots.tradeDate, clock.date));
-    if (existing.some((r) => r.price != null && isFinalAt(clock.date, r.fetchedAt))) {
+    // The check goes through loadSeries so it uses the same share-
+    // finality gate as everything else: a stored row whose exchange
+    // batch had not been republished does not count as final here.
+    const byCode = await loadSeries(ctx);
+    if (FUNDS.some((def) => (byCode.get(def.code) ?? []).some((s) => s.date === clock.date))) {
       return skip(`${clock.date} 的定版数据已写入，盘中估算不再更新`, clock.date);
     }
-    const byCode = await loadSeries(ctx);
     const stmts: BatchItem<"sqlite">[] = [];
     for (const q of todays) {
       const list = byCode.get(q.code) ?? [];
@@ -1169,14 +1301,6 @@ const dashboardResponse = z.object({
 });
 
 type Dashboard = z.infer<typeof dashboardResponse>;
-
-function prevWeekday(dateStr: string): string {
-  const d = new Date(`${dateStr}T12:00:00Z`);
-  do {
-    d.setUTCDate(d.getUTCDate() - 1);
-  } while (d.getUTCDay() === 0 || d.getUTCDay() === 6);
-  return d.toISOString().slice(0, 10);
-}
 
 function computeProgress(code: string, scaleYi: number | null) {
   const cfg = PROGRESS_CFG[code];
@@ -1576,7 +1700,7 @@ const backfillResponse = z.object({
 export const Actions = {
   refreshData: defineAction({
     description:
-      "抓取全部9只宽基ETF的最新份额、价格与成交额（腾讯行情），存入当日快照（含全天成交额 turnoverYi，供近5日日均成交额基线）、更新每日小结与周报，并回补沪深300指数日线（腾讯K线）供越跌越买对照。563360（华泰柏瑞中证A500）为普通监控对象，不设目标进度。当日行情在收盘定版前（当日 15:05 前抓到）仍是上一收盘的份额口径，不写入快照，避免把没有数据的日子记成 0。",
+      "抓取全部9只宽基ETF的最新份额、价格与成交额（腾讯行情），存入当日快照（含全天成交额 turnoverYi，供近5日日均成交额基线）、更新每日小结与周报，并回补沪深300指数日线（腾讯K线）供越跌越买对照。563360（华泰柏瑞中证A500）为普通监控对象，不设目标进度。份额定版门槛：价格收盘即定版，但份额要等交易所晚间发布后行情源才更新（实测收盘后数小时仍是上一交易日口径，上交所比深交所更晚）；当日抓到的行情只有在对应交易所的份额批次确已更新（该所至少一只基金份额与上一交易日不同、且记录无缺日）时才写入，未定版的批次不落库，避免把份额还没发布的日子记成 0 流入；次日抓到该日期数据时按已发布口径补写。",
     request: z.object({}),
     response: refreshResponse,
     async handler(ctx): Promise<z.infer<typeof refreshResponse>> {

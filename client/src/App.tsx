@@ -224,8 +224,8 @@ function VerdictHero({
 
       <p className="mt-1.5 text-xs text-[var(--dim)]">
         {isLatest
-          ? "今日数据今晚约 18:30 更新后自动替换"
-          : `正在回看 ${dateLabel(selected)}；最新数据为 ${dateLabel(data.latestTradeDate)}，今晚约 18:30 更新`}
+          ? "今日份额今晚发布后自动替换（收盘价已定版，份额以交易所晚间发布为准）"
+          : `正在回看 ${dateLabel(selected)}；最新数据为 ${dateLabel(data.latestTradeDate)}，今日份额今晚发布后更新`}
       </p>
 
       <div className="mt-3 flex flex-wrap items-center gap-2">
