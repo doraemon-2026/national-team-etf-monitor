@@ -21,7 +21,9 @@ type MainFund = Dashboard["mains"][number];
 type SideFund = Dashboard["sides"][number];
 type AnyFund = MainFund | SideFund;
 type Summary = Dashboard["summaries"][number];
+type SummaryArchiveMonth = Dashboard["summaryArchive"][number];
 type Weekly = Dashboard["weekly"][number];
+type WeeklyArchiveYear = Dashboard["weeklyArchive"][number];
 type Analytics = Dashboard["analytics"];
 type Intraday = NonNullable<Dashboard["intraday"]>;
 type TrendPoint = AnyFund["trend"][number];
@@ -77,6 +79,12 @@ function dateLabel(d: string | null): string {
   const day = Number(parts[2]);
   if (!m || !day) return d;
   return `${m}月${day}日`;
+}
+
+/** "2026-11" → "2026年11月" */
+function monthLabel(month: string): string {
+  const [y, m] = month.split("-");
+  return `${y}年${Number(m)}月`;
 }
 
 function win(f: AnyFund, key: string) {
@@ -875,12 +883,128 @@ function SummaryChips({ s }: { s: Summary }) {
   );
 }
 
+function SummaryRow({
+  s,
+  isOpen,
+  isSelected,
+  onToggle,
+  onJump,
+}: {
+  s: Summary;
+  isOpen: boolean;
+  isSelected: boolean;
+  onToggle: () => void;
+  onJump: (date: string) => void;
+}) {
+  return (
+    <div className={isSelected ? "bg-[var(--accent-soft)]" : undefined}>
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={isOpen}
+        className="flex w-full items-baseline gap-3 px-5 py-3.5 text-left sm:px-6"
+      >
+        <span className="num shrink-0 text-sm text-[var(--dim)]">{s.date}</span>
+        <span className="min-w-0 flex-1 truncate text-sm text-[var(--text)]">{s.headline}</span>
+        <span className={`num hidden shrink-0 text-sm sm:block ${tone(s.totalInflowYi)}`}>{signed(s.totalInflowYi)} 亿</span>
+        <span className="shrink-0 text-xs text-[var(--dim)]">{isOpen ? "收起" : "展开"}</span>
+      </button>
+      {isOpen ? (
+        <div className="px-5 pb-5 sm:px-6">
+          <p className="max-w-3xl text-sm leading-7 text-[var(--text)]">{s.body}</p>
+          <div className="mt-3">
+            <SummaryChips s={s} />
+          </div>
+          {!isSelected ? (
+            <button
+              type="button"
+              onClick={() => onJump(s.date)}
+              className="mt-3 text-sm text-[var(--accent)]"
+            >
+              查看这一天整页数据
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/* One folded month of older summaries; entries load on first expand. */
+function ArchiveMonth({
+  info,
+  recentDates,
+  selectedDate,
+  onJump,
+}: {
+  info: SummaryArchiveMonth;
+  recentDates: Set<string>;
+  selectedDate: string | null;
+  onJump: (date: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [openDate, setOpenDate] = useState<string | null>(null);
+  const q = useQuery({
+    queryKey: ["summariesByMonth", info.month],
+    queryFn: () => api.getSummariesByMonth({ month: info.month }),
+    enabled: open,
+  });
+  const items = (q.data?.summaries ?? []).filter((s) => !recentDates.has(s.date));
+  return (
+    <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
+      <button
+        type="button"
+        onClick={() => setOpen(!open)}
+        aria-expanded={open}
+        className="flex w-full items-baseline gap-3 px-5 py-3.5 text-left sm:px-6"
+      >
+        <span className="shrink-0 text-sm font-medium text-[var(--text)]">{monthLabel(info.month)}</span>
+        <span className="num shrink-0 text-sm text-[var(--dim)]">{info.days} 天</span>
+        <span className="min-w-0 flex-1" />
+        <span className="num shrink-0 text-sm text-[var(--dim)]">
+          合计 <span className={tone(info.totalInflowYi)}>{signed(info.totalInflowYi)} 亿</span>
+        </span>
+        <span className="shrink-0 text-xs text-[var(--dim)]">{open ? "收起" : "展开"}</span>
+      </button>
+      {open ? (
+        q.isPending ? (
+          <p className="px-5 pb-4 text-sm text-[var(--dim)] sm:px-6">加载中…</p>
+        ) : q.isError ? (
+          <div className="px-5 pb-4 sm:px-6">
+            <span className="text-sm text-[var(--dim)]">这个月的归档加载失败。</span>
+            <button type="button" onClick={() => q.refetch()} className="ml-2 text-sm text-[var(--accent)]">
+              重试
+            </button>
+          </div>
+        ) : items.length === 0 ? (
+          <p className="px-5 pb-4 text-sm text-[var(--dim)] sm:px-6">这个月的小结都在上面的近期列表里。</p>
+        ) : (
+          <div className="divide-y divide-[var(--border)] border-t border-[var(--border)]">
+            {items.map((s) => (
+              <SummaryRow
+                key={s.date}
+                s={s}
+                isOpen={openDate === s.date}
+                isSelected={s.date === selectedDate}
+                onToggle={() => setOpenDate(openDate === s.date ? null : s.date)}
+                onJump={onJump}
+              />
+            ))}
+          </div>
+        )
+      ) : null}
+    </div>
+  );
+}
+
 function SummaryHistory({
   summaries,
+  archive,
   selectedDate,
   onJump,
 }: {
   summaries: Summary[];
+  archive: SummaryArchiveMonth[];
   selectedDate: string | null;
   onJump: (date: string) => void;
 }) {
@@ -890,51 +1014,35 @@ function SummaryHistory({
     setSeenSelected(selectedDate);
     setOpen(selectedDate);
   }
-  if (summaries.length === 0) return null;
+  if (summaries.length === 0 && archive.length === 0) return null;
+  const recentDates = new Set(summaries.map((s) => s.date));
   return (
     <section>
       <div className="mb-3 flex flex-wrap items-baseline gap-x-3 gap-y-1">
         <h2 className="text-lg font-medium text-[var(--text)]">每日小结</h2>
-        <p className="text-xs text-[var(--dim)]">每次刷新自动生成并保存 · 点日期展开全文</p>
+        <p className="text-xs text-[var(--dim)]">每次刷新自动生成并保存 · 点日期展开全文 · 更早的按月归档</p>
       </div>
-      <div className="divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
-        {summaries.map((s) => {
-          const isOpen = open === s.date;
-          const isSelected = s.date === selectedDate;
-          return (
-            <div key={s.date} className={isSelected ? "bg-[var(--accent-soft)]" : undefined}>
-              <button
-                type="button"
-                onClick={() => setOpen(isOpen ? null : s.date)}
-                aria-expanded={isOpen}
-                className="flex w-full items-baseline gap-3 px-5 py-3.5 text-left sm:px-6"
-              >
-                <span className="num shrink-0 text-sm text-[var(--dim)]">{s.date}</span>
-                <span className="min-w-0 flex-1 truncate text-sm text-[var(--text)]">{s.headline}</span>
-                <span className={`num hidden shrink-0 text-sm sm:block ${tone(s.totalInflowYi)}`}>{signed(s.totalInflowYi)} 亿</span>
-                <span className="shrink-0 text-xs text-[var(--dim)]">{isOpen ? "收起" : "展开"}</span>
-              </button>
-              {isOpen ? (
-                <div className="px-5 pb-5 sm:px-6">
-                  <p className="max-w-3xl text-sm leading-7 text-[var(--text)]">{s.body}</p>
-                  <div className="mt-3">
-                    <SummaryChips s={s} />
-                  </div>
-                  {!isSelected ? (
-                    <button
-                      type="button"
-                      onClick={() => onJump(s.date)}
-                      className="mt-3 text-sm text-[var(--accent)]"
-                    >
-                      查看这一天整页数据
-                    </button>
-                  ) : null}
-                </div>
-              ) : null}
-            </div>
-          );
-        })}
-      </div>
+      {summaries.length > 0 ? (
+        <div className="divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
+          {summaries.map((s) => (
+            <SummaryRow
+              key={s.date}
+              s={s}
+              isOpen={open === s.date}
+              isSelected={s.date === selectedDate}
+              onToggle={() => setOpen(open === s.date ? null : s.date)}
+              onJump={onJump}
+            />
+          ))}
+        </div>
+      ) : null}
+      {archive.length > 0 ? (
+        <div className="mt-3 flex flex-col gap-2">
+          {archive.map((m) => (
+            <ArchiveMonth key={m.month} info={m} recentDates={recentDates} selectedDate={selectedDate} onJump={onJump} />
+          ))}
+        </div>
+      ) : null}
     </section>
   );
 }
@@ -1078,54 +1186,153 @@ function AnalyticsSection({
 
 /* ---------- weekly reports ---------- */
 
-function WeeklyHistory({ weekly }: { weekly: Weekly[] }) {
+function WeeklyRow({
+  w,
+  isOpen,
+  onToggle,
+}: {
+  w: Weekly;
+  isOpen: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <div>
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={isOpen}
+        className="flex w-full items-baseline gap-3 px-5 py-3.5 text-left sm:px-6"
+      >
+        <span className="num shrink-0 text-sm text-[var(--dim)]">{w.weekStart} 起一周</span>
+        <span className="min-w-0 flex-1 truncate text-sm text-[var(--text)]">{w.headline}</span>
+        <span className={`num hidden shrink-0 text-sm sm:block ${tone(w.totalInflowYi)}`}>{signed(w.totalInflowYi)} 亿</span>
+        <span className="shrink-0 text-xs text-[var(--dim)]">{isOpen ? "收起" : "展开"}</span>
+      </button>
+      {isOpen ? (
+        <div className="px-5 pb-5 sm:px-6">
+          <p className="max-w-3xl text-sm leading-7 text-[var(--text)]">{w.body}</p>
+          <div className="num mt-3 flex flex-wrap gap-x-5 gap-y-1 text-sm">
+            <span className="text-[var(--dim)]">本周合计 <span className={`font-medium ${tone(w.totalInflowYi)}`}>{signed(w.totalInflowYi)} 亿</span></span>
+            <span className="text-[var(--dim)]">交易日 {w.tradingDays ?? "—"} 天</span>
+            {w.bestDate ? (
+              <span className="text-[var(--dim)]">最大流入日 <span className="text-[var(--text)]">{w.bestDate} {signed(w.bestInflowYi)} 亿</span></span>
+            ) : null}
+            {w.topName ? (
+              <span className="text-[var(--dim)]">主力基金 <span className="text-[var(--text)]">{w.topName} {signed(w.topInflowYi)} 亿</span></span>
+            ) : null}
+            <span className="text-[var(--dim)]">
+              大盘 {signed(w.largeInflowYi)} 亿 · 中小盘 {signed(w.smallInflowYi)} 亿
+              {w.largeSharePct != null ? <> · 大盘占 {num(w.largeSharePct, 0)}%</> : null}
+            </span>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/* One folded year of older weekly reports; entries load on first expand. */
+function ArchiveYear({
+  info,
+  recentStarts,
+  selectedDate,
+}: {
+  info: WeeklyArchiveYear;
+  recentStarts: Set<string>;
+  selectedDate: string | null;
+}) {
+  const [open, setOpen] = useState(false);
+  const [openWeek, setOpenWeek] = useState<string | null>(null);
+  const q = useQuery({
+    queryKey: ["weeklyByYear", info.year],
+    queryFn: () => api.getWeeklyByYear({ year: info.year }),
+    enabled: open,
+  });
+  const items = (q.data?.weekly ?? []).filter(
+    (w) => !recentStarts.has(w.weekStart) && (selectedDate == null || w.weekStart <= selectedDate),
+  );
+  return (
+    <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
+      <button
+        type="button"
+        onClick={() => setOpen(!open)}
+        aria-expanded={open}
+        className="flex w-full items-baseline gap-3 px-5 py-3.5 text-left sm:px-6"
+      >
+        <span className="shrink-0 text-sm font-medium text-[var(--text)]">{info.year}年</span>
+        <span className="num shrink-0 text-sm text-[var(--dim)]">{info.weeks} 周</span>
+        <span className="min-w-0 flex-1" />
+        <span className="num shrink-0 text-sm text-[var(--dim)]">
+          合计 <span className={tone(info.totalInflowYi)}>{signed(info.totalInflowYi)} 亿</span>
+        </span>
+        <span className="shrink-0 text-xs text-[var(--dim)]">{open ? "收起" : "展开"}</span>
+      </button>
+      {open ? (
+        q.isPending ? (
+          <p className="px-5 pb-4 text-sm text-[var(--dim)] sm:px-6">加载中…</p>
+        ) : q.isError ? (
+          <div className="px-5 pb-4 sm:px-6">
+            <span className="text-sm text-[var(--dim)]">这一年的归档加载失败。</span>
+            <button type="button" onClick={() => q.refetch()} className="ml-2 text-sm text-[var(--accent)]">
+              重试
+            </button>
+          </div>
+        ) : items.length === 0 ? (
+          <p className="px-5 pb-4 text-sm text-[var(--dim)] sm:px-6">这一年的周报都在上面的近期列表里。</p>
+        ) : (
+          <div className="divide-y divide-[var(--border)] border-t border-[var(--border)]">
+            {items.map((w) => (
+              <WeeklyRow
+                key={w.weekStart}
+                w={w}
+                isOpen={openWeek === w.weekStart}
+                onToggle={() => setOpenWeek(openWeek === w.weekStart ? null : w.weekStart)}
+              />
+            ))}
+          </div>
+        )
+      ) : null}
+    </div>
+  );
+}
+
+function WeeklyHistory({
+  weekly,
+  archive,
+  selectedDate,
+}: {
+  weekly: Weekly[];
+  archive: WeeklyArchiveYear[];
+  selectedDate: string | null;
+}) {
   const [open, setOpen] = useState<string | null>(null);
-  if (weekly.length === 0) return null;
+  if (weekly.length === 0 && archive.length === 0) return null;
+  const recentStarts = new Set(weekly.map((w) => w.weekStart));
   return (
     <section>
       <div className="mb-3 flex flex-wrap items-baseline gap-x-3 gap-y-1">
         <h2 className="text-lg font-medium text-[var(--text)]">周报</h2>
-        <p className="text-xs text-[var(--dim)]">每周自动汇总并留存 · 本周随每日刷新更新，点一行展开</p>
+        <p className="text-xs text-[var(--dim)]">每周自动汇总并留存 · 本周随每日刷新更新，点一行展开 · 更早的按年归档</p>
       </div>
-      <div className="divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
-        {weekly.map((w) => {
-          const isOpen = open === w.weekStart;
-          return (
-            <div key={w.weekStart}>
-              <button
-                type="button"
-                onClick={() => setOpen(isOpen ? null : w.weekStart)}
-                aria-expanded={isOpen}
-                className="flex w-full items-baseline gap-3 px-5 py-3.5 text-left sm:px-6"
-              >
-                <span className="num shrink-0 text-sm text-[var(--dim)]">{w.weekStart} 起一周</span>
-                <span className="min-w-0 flex-1 truncate text-sm text-[var(--text)]">{w.headline}</span>
-                <span className={`num hidden shrink-0 text-sm sm:block ${tone(w.totalInflowYi)}`}>{signed(w.totalInflowYi)} 亿</span>
-                <span className="shrink-0 text-xs text-[var(--dim)]">{isOpen ? "收起" : "展开"}</span>
-              </button>
-              {isOpen ? (
-                <div className="px-5 pb-5 sm:px-6">
-                  <p className="max-w-3xl text-sm leading-7 text-[var(--text)]">{w.body}</p>
-                  <div className="num mt-3 flex flex-wrap gap-x-5 gap-y-1 text-sm">
-                    <span className="text-[var(--dim)]">本周合计 <span className={`font-medium ${tone(w.totalInflowYi)}`}>{signed(w.totalInflowYi)} 亿</span></span>
-                    <span className="text-[var(--dim)]">交易日 {w.tradingDays ?? "—"} 天</span>
-                    {w.bestDate ? (
-                      <span className="text-[var(--dim)]">最大流入日 <span className="text-[var(--text)]">{w.bestDate} {signed(w.bestInflowYi)} 亿</span></span>
-                    ) : null}
-                    {w.topName ? (
-                      <span className="text-[var(--dim)]">主力基金 <span className="text-[var(--text)]">{w.topName} {signed(w.topInflowYi)} 亿</span></span>
-                    ) : null}
-                    <span className="text-[var(--dim)]">
-                      大盘 {signed(w.largeInflowYi)} 亿 · 中小盘 {signed(w.smallInflowYi)} 亿
-                      {w.largeSharePct != null ? <> · 大盘占 {num(w.largeSharePct, 0)}%</> : null}
-                    </span>
-                  </div>
-                </div>
-              ) : null}
-            </div>
-          );
-        })}
-      </div>
+      {weekly.length > 0 ? (
+        <div className="divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
+          {weekly.map((w) => (
+            <WeeklyRow
+              key={w.weekStart}
+              w={w}
+              isOpen={open === w.weekStart}
+              onToggle={() => setOpen(open === w.weekStart ? null : w.weekStart)}
+            />
+          ))}
+        </div>
+      ) : null}
+      {archive.length > 0 ? (
+        <div className="mt-3 flex flex-col gap-2">
+          {archive.map((y) => (
+            <ArchiveYear key={y.year} info={y} recentStarts={recentStarts} selectedDate={selectedDate} />
+          ))}
+        </div>
+      ) : null}
     </section>
   );
 }
@@ -1212,8 +1419,8 @@ export function App() {
                 <Leaderboard funds={allFunds} selectedDate={data.selectedDate} isLatest={data.isLatest} intraday={data.intraday} />
                 <CompareChart funds={allFunds} intraday={data.intraday} />
                 <AnalyticsSection analytics={data.analytics} funds={allFunds} selectedDate={data.selectedDate} isLatest={data.isLatest} />
-                <SummaryHistory summaries={data.summaries} selectedDate={data.selectedDate} onJump={setSelectedDate} />
-                <WeeklyHistory weekly={data.weekly} />
+                <SummaryHistory summaries={data.summaries} archive={data.summaryArchive} selectedDate={data.selectedDate} onJump={setSelectedDate} />
+                <WeeklyHistory weekly={data.weekly} archive={data.weeklyArchive} selectedDate={data.selectedDate} />
               </>
             )}
 

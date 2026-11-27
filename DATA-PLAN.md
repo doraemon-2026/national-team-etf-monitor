@@ -83,6 +83,12 @@
 - 验证（沙箱复刻生产库实测）：getDashboard 最新定版日回到 2026-11-26（当日合计 +456.83 亿），累计流入恢复 +633.86 亿，11-27 以盘中估算条呈现（收盘价 +5.13% 等、合计成交额 633.95 亿）；16:41 实时调用 refresh 路径正确拒写并记录「已收盘，但份额尚未发布」。
 - 页面文案同步：结论面板状态小字由「今晚约 18:30 更新」改为「今日份额今晚发布后自动替换（收盘价已定版，份额以交易所晚间发布为准）」——18:30 定时刷新仍会尝试，但能否写入取决于份额是否已发布，不再承诺具体时刻。提示主代理：外部 20:26 定版核对与 18:30 定时刷新都可能早于上交所份额发布，届时页面/API 给出的是「尚未发布」而非定版数字，属预期行为。
 
+## 2026-11-27 小结/周报分层归档（近期列表 + 按月/按年归档，不用数字页码）
+- 用户原话：每日小结有没有考虑后续分页；确认方案「近期列表 + 按月归档」。
+- 每日小结：`getDashboard` 的 summaries 由最近 30 条改为最近 14 条（近期列表，行为不变：可展开正文、点小结跳该日整页）；响应新增 `summaryArchive` 月份索引——对第 15 条起的小结按 YYYY-MM 分组，给出该月归档天数与归档条目 totalInflowYi 合计（仅统计非空值，全空为 null）。新动作 `getSummariesByMonth({month})` 按月返回该月全部已存小结（与 dashboard 相同的定版过滤：日期必须存在于定版快照序列），前端展开折叠条时才拉取，并过滤掉已在近期列表中的日期避免重复。没有更早数据时 summaryArchive 为空，前端不渲染归档区。
+- 周报同理：weekly 保持最近 12 条；响应新增 `weeklyArchive` 年份索引（年份、归档周数、归档合计流入，按 dashboard 相同的 selectedDate 过滤口径）；新动作 `getWeeklyByYear({year})` 返回该年全部已存周报，前端展开时拉取并过滤近期列表已有及晚于所选日期的周。
+- 数据完整性：归档只读已存的 daily_summaries / weekly_summaries 表，不生成、不补写、不截断；缺失月份/年份不出现在索引中。
+
 ## Long-term data behavior
 - **Refresh policy**: refreshData fetches all 8 funds from qt.gtimg.cn and upserts one snapshot per (fund, trade date); getDashboard serves stored snapshots and, when the newest snapshot is not from today (Asia/Shanghai), triggers the same fetch path so the page self-heals on open. A daily silent cron (18:30 Asia/Shanghai, after close) calls refreshData to keep history accumulating even when the page is not opened. Manual refresh button calls refreshData.
 - **Growth**: snapshots table keyed by (code, date); prune to the latest 60 trading days per fund. Seeded once with the two brief-supplied anchor rows (510300/510310 on 2026-11-19, shares only from the brief, price/scale left null and rendered as —) so day-change and progress have a real baseline from day one; no other rows are fabricated — the 20-day history table fills in as real snapshots accumulate.

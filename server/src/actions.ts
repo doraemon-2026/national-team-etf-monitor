@@ -1296,9 +1296,67 @@ const dashboardResponse = z.object({
   mains: z.array(mainFundZ),
   sides: z.array(sideFundZ),
   summaries: z.array(summaryZ),
+  // Archive index for daily summaries older than the recent list:
+  // one entry per month that actually has stored summaries, newest
+  // first. days/totalInflowYi cover exactly the archived entries of
+  // that month (the ones not in the recent list); getSummariesByMonth
+  // loads the entries themselves on demand.
+  summaryArchive: z.array(
+    z.object({
+      month: z.string(), // YYYY-MM
+      days: z.number(),
+      totalInflowYi: z.number().nullable(),
+    }),
+  ),
   analytics: analyticsZ,
   weekly: z.array(weeklyZ),
+  // Same idea for weekly reports: years beyond the recent list.
+  weeklyArchive: z.array(
+    z.object({
+      year: z.string(), // YYYY
+      weeks: z.number(),
+      totalInflowYi: z.number().nullable(),
+    }),
+  ),
 });
+
+type SummaryRowT = typeof schema.dailySummaries.$inferSelect;
+type WeeklyRowT = typeof schema.weeklySummaries.$inferSelect;
+
+function toSummary(r: SummaryRowT): z.infer<typeof summaryZ> {
+  return {
+    date: r.tradeDate,
+    headline: r.headline,
+    body: r.body,
+    totalScaleYi: r.totalScaleYi,
+    totalInflowYi: r.totalInflowYi,
+    mainsInflowYi: r.mainsInflowYi,
+    inflowCount: r.inflowCount,
+    outflowCount: r.outflowCount,
+    topCode: r.topCode,
+    topName: r.topName,
+    topInflowYi: r.topInflowYi,
+  };
+}
+
+function toWeekly(r: WeeklyRowT): z.infer<typeof weeklyZ> {
+  return {
+    weekStart: r.weekStart,
+    weekEnd: r.weekEnd,
+    headline: r.headline,
+    body: r.body,
+    tradingDays: r.tradingDays,
+    totalInflowYi: r.totalInflowYi,
+    bestDate: r.bestDate,
+    bestInflowYi: r.bestInflowYi,
+    topCode: r.topCode,
+    topName: r.topName,
+    topInflowYi: r.topInflowYi,
+    largeInflowYi: r.largeInflowYi,
+    smallInflowYi: r.smallInflowYi,
+    largeSharePct: r.largeSharePct,
+  };
+}
 
 type Dashboard = z.infer<typeof dashboardResponse>;
 
@@ -1486,23 +1544,23 @@ async function loadDashboard(ctx: Ctx, asOf?: string | null): Promise<Dashboard>
   // Only days that exist in the final snapshot series may surface — a
   // summary written for a not-yet-final date (provisional zero day) stays
   // hidden until that date's real data lands and the summary is recomputed.
-  const summaries = [...summaryRows]
+  // The page shows the newest ~14 directly (recent list); everything older
+  // is reachable through the per-month archive (summaryArchive index here,
+  // entries via getSummariesByMonth). Nothing stored is dropped.
+  const allSummaries = [...summaryRows]
     .filter((r) => allDateSet.has(r.tradeDate))
     .reverse()
-    .slice(0, 30)
-    .map((r) => ({
-    date: r.tradeDate,
-    headline: r.headline,
-    body: r.body,
-    totalScaleYi: r.totalScaleYi,
-    totalInflowYi: r.totalInflowYi,
-    mainsInflowYi: r.mainsInflowYi,
-    inflowCount: r.inflowCount,
-    outflowCount: r.outflowCount,
-    topCode: r.topCode,
-    topName: r.topName,
-    topInflowYi: r.topInflowYi,
-  }));
+    .map(toSummary);
+  const summaries = allSummaries.slice(0, 14);
+  const summaryArchiveMap = new Map<string, { month: string; days: number; totalInflowYi: number | null }>();
+  for (const s of allSummaries.slice(14)) {
+    const month = s.date.slice(0, 7);
+    const g = summaryArchiveMap.get(month) ?? { month, days: 0, totalInflowYi: null };
+    g.days += 1;
+    if (s.totalInflowYi != null) g.totalInflowYi = round2((g.totalInflowYi ?? 0) + s.totalInflowYi);
+    summaryArchiveMap.set(month, g);
+  }
+  const summaryArchive = [...summaryArchiveMap.values()];
 
   // Intraday estimates surface only on the latest view and only while
   // their trade date has no final snapshot — once the day's final data
@@ -1625,26 +1683,22 @@ async function loadDashboard(ctx: Ctx, asOf?: string | null): Promise<Dashboard>
   };
 
   const weeklyRows = await db.select().from(schema.weeklySummaries).orderBy(asc(schema.weeklySummaries.weekStart));
-  const weekly = [...weeklyRows]
+  // Recent weekly reports (newest 12) list directly; older ones fold into
+  // a per-year archive (weeklyArchive index, entries via getWeeklyByYear).
+  const allWeekly = [...weeklyRows]
     .filter((r) => selectedDate == null || r.weekStart <= selectedDate)
     .reverse()
-    .slice(0, 12)
-    .map((r) => ({
-      weekStart: r.weekStart,
-      weekEnd: r.weekEnd,
-      headline: r.headline,
-      body: r.body,
-      tradingDays: r.tradingDays,
-      totalInflowYi: r.totalInflowYi,
-      bestDate: r.bestDate,
-      bestInflowYi: r.bestInflowYi,
-      topCode: r.topCode,
-      topName: r.topName,
-      topInflowYi: r.topInflowYi,
-      largeInflowYi: r.largeInflowYi,
-      smallInflowYi: r.smallInflowYi,
-      largeSharePct: r.largeSharePct,
-    }));
+    .map(toWeekly);
+  const weekly = allWeekly.slice(0, 12);
+  const weeklyArchiveMap = new Map<string, { year: string; weeks: number; totalInflowYi: number | null }>();
+  for (const w of allWeekly.slice(12)) {
+    const year = w.weekStart.slice(0, 4);
+    const g = weeklyArchiveMap.get(year) ?? { year, weeks: 0, totalInflowYi: null };
+    g.weeks += 1;
+    if (w.totalInflowYi != null) g.totalInflowYi = round2((g.totalInflowYi ?? 0) + w.totalInflowYi);
+    weeklyArchiveMap.set(year, g);
+  }
+  const weeklyArchive = [...weeklyArchiveMap.values()];
 
   const hasMain = mains.some((m) => m.latest != null);
   return {
@@ -1662,8 +1716,10 @@ async function loadDashboard(ctx: Ctx, asOf?: string | null): Promise<Dashboard>
     mains,
     sides,
     summaries,
+    summaryArchive,
     analytics,
     weekly,
+    weeklyArchive,
   };
 }
 
@@ -1682,6 +1738,16 @@ const intradayRefreshResponse = z.object({
   tradeDate: z.string().nullable(),
   message: z.string(),
   capturedAt: z.string(),
+});
+
+const summariesByMonthResponse = z.object({
+  month: z.string(),
+  summaries: z.array(summaryZ),
+});
+
+const weeklyByYearResponse = z.object({
+  year: z.string(),
+  weekly: z.array(weeklyZ),
 });
 
 const backfillResponse = z.object({
@@ -1750,9 +1816,50 @@ export const Actions = {
     },
   }),
 
+  getSummariesByMonth: defineAction({
+    description:
+      "按月读取已存的每日小结（归档展开时调用）：month 为 YYYY-MM，返回该月全部已存小结（新→旧），与 getDashboard 相同的定版过滤——只有在定版快照序列中存在的日期才返回，未定版日期的小结不出现。数据来自 daily_summaries 表，不生成、不补写任何月份。",
+    request: z.object({ month: z.string().regex(/^\d{4}-\d{2}$/) }),
+    response: summariesByMonthResponse,
+    async handler(ctx, args): Promise<z.infer<typeof summariesByMonthResponse>> {
+      const db = ctx.db<typeof schema>();
+      const byCode = await loadSeries(ctx);
+      const dateSet = new Set<string>();
+      for (const list of byCode.values()) for (const s of list) dateSet.add(s.date);
+      const rows = await db
+        .select()
+        .from(schema.dailySummaries)
+        .orderBy(asc(schema.dailySummaries.tradeDate));
+      const summaries = rows
+        .filter((r) => r.tradeDate.startsWith(args.month) && dateSet.has(r.tradeDate))
+        .reverse()
+        .map(toSummary);
+      return { month: args.month, summaries };
+    },
+  }),
+
+  getWeeklyByYear: defineAction({
+    description:
+      "按年读取已存的周报（归档展开时调用）：year 为 YYYY，返回该年全部已存周报（新→旧），数据来自 weekly_summaries 表，不生成、不补写任何年份。",
+    request: z.object({ year: z.string().regex(/^\d{4}$/) }),
+    response: weeklyByYearResponse,
+    async handler(ctx, args): Promise<z.infer<typeof weeklyByYearResponse>> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.weeklySummaries)
+        .orderBy(asc(schema.weeklySummaries.weekStart));
+      const weekly = rows
+        .filter((r) => r.weekStart.startsWith(args.year))
+        .reverse()
+        .map(toWeekly);
+      return { year: args.year, weekly };
+    },
+  }),
+
   getDashboard: defineAction({
     description:
-      "返回监控页全部数据：总览多维统计、两只主监控基金的最新值/目标进度/多窗口统计/趋势序列/历史、七只旁证基金（含新增的华泰柏瑞中证A500 563360）的统计与趋势、最近30条每日小结、最近12条周报，以及次级维度 analytics（所选日大小盘结构、逐日合计流入与沪深300涨跌对照及越跌越买统计、折溢价可用性说明）和数据来源与抓取时间。每只基金的统计含流入强度（当日流入占自身规模%）与流入加速度（近5日均值 vs 此前5日均值，样本不足为 null）；折溢价率因无可靠净值源可达，premiumPct 恒为 null 并在 analytics.premiumNote 中说明，绝不估算。所有趋势与统计只使用已收盘定版的交易日：未定版的当日盘中快照（份额仍是上一收盘口径）一律排除，绝不合成 0 点，「今日」口径即最近一个有数据的交易日。可传 date（YYYY-MM-DD）回看某个已有数据的交易日：整页按该日收盘口径计算（selectedDate/availableDates/isLatest 供前端做日期切换）。不传 date 时默认锁定最近一个有数据的交易日，数据过期时自动先抓取一次，并为缺失日期补写每日小结与周报。响应另含 intraday 字段：仅在查看最新日且当天尚无定版数据时给出盘中估算（最新价、较昨收涨跌、按最近定版份额估算的规模），与定版数据严格分离。intraday 每只基金另带 turnoverYi（当日盘中累计成交额，亿元）、avgTurnover5Yi（近最多 5 个定版交易日的日均全天成交额，亿元）与 turnoverSampleDays（该均值实际覆盖的定版天数，成交额自上线后才积累，初期小于 5），合计层带 totalTurnoverYi 与 totalAvgTurnover5Yi（9 只同口径），供盘中异动判断（放量对照）使用；成交额是真实成交金额，不产生任何盘中份额或流入数字。",
+      "返回监控页全部数据：总览多维统计、两只主监控基金的最新值/目标进度/多窗口统计/趋势序列/历史、七只旁证基金（含新增的华泰柏瑞中证A500 563360）的统计与趋势、最近14条每日小结（更早的按月归档：summaryArchive 给月份索引——月份、归档天数、该月归档合计流入，条目用 getSummariesByMonth 按月拉取）、最近12条周报（更早的按年归档：weeklyArchive 给年份索引，条目用 getWeeklyByYear 按年拉取），以及次级维度 analytics（所选日大小盘结构、逐日合计流入与沪深300涨跌对照及越跌越买统计、折溢价可用性说明）和数据来源与抓取时间。每只基金的统计含流入强度（当日流入占自身规模%）与流入加速度（近5日均值 vs 此前5日均值，样本不足为 null）；折溢价率因无可靠净值源可达，premiumPct 恒为 null 并在 analytics.premiumNote 中说明，绝不估算。所有趋势与统计只使用已收盘定版的交易日：未定版的当日盘中快照（份额仍是上一收盘口径）一律排除，绝不合成 0 点，「今日」口径即最近一个有数据的交易日。可传 date（YYYY-MM-DD）回看某个已有数据的交易日：整页按该日收盘口径计算（selectedDate/availableDates/isLatest 供前端做日期切换）。不传 date 时默认锁定最近一个有数据的交易日，数据过期时自动先抓取一次，并为缺失日期补写每日小结与周报。响应另含 intraday 字段：仅在查看最新日且当天尚无定版数据时给出盘中估算（最新价、较昨收涨跌、按最近定版份额估算的规模），与定版数据严格分离。intraday 每只基金另带 turnoverYi（当日盘中累计成交额，亿元）、avgTurnover5Yi（近最多 5 个定版交易日的日均全天成交额，亿元）与 turnoverSampleDays（该均值实际覆盖的定版天数，成交额自上线后才积累，初期小于 5），合计层带 totalTurnoverYi 与 totalAvgTurnover5Yi（9 只同口径），供盘中异动判断（放量对照）使用；成交额是真实成交金额，不产生任何盘中份额或流入数字。",
     request: z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional() }),
     response: dashboardResponse,
     async handler(ctx, args): Promise<Dashboard> {
